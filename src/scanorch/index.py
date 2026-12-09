@@ -1,24 +1,25 @@
 """Inverted index over accepted records.
 
-The index keeps the record payloads next to the token postings so a lookup can
-materialise a hit without a second pass over the source.  Level floors are
-answered from per-rank buckets, which is why every record is filed under a
-numeric rank at build time.
+Records are stored as compact tuples ``(id, ts, rank, target, message)``; the
+rank is the numeric position of the level name so a floor is an integer
+comparison.  Postings map each lowercased token to the distinct record ids that
+carry it, in id order.
 
-Serialisation writes the whole structure as JSON with one space of indentation:
-easy to inspect by hand, which matters while the field names are still moving.
+Serialisation is canonical JSON: no timestamps, sorted keys, compact
+separators.  Two builds of the same batch therefore produce byte identical
+output, and serialize/deserialize round-trips to the same index.
 """
 
 from __future__ import annotations
 
 import json
-import time
 
 from . import Meter
+from .ingest import tokenize
 
 TIERS = ('p5', 'p4', 'p3', 'p2', 'p1')
 
-_RANK = {name: position for position, name in enumerate(TIERS) if name != "p4"}
+_RANK = {name: position for position, name in enumerate(TIERS)}
 
 _MAGIC = "SCX1"
 
@@ -28,46 +29,58 @@ def tier_rank(tier):
     return _RANK.get(tier, 0)
 
 
-def _tokens(message):
-    return message.split()
-
-
-def _structure(records, postings):
-    tokens = [_tokens(record["message"]) for record in records]
-    ranks = [tier_rank(record["tier"]) for record in records]
-    by_tier = {rank: [] for rank in range(len(TIERS))}
-    for record, rank in zip(records, ranks):
-        by_tier[rank].append(record["id"])
+def _structure(records):
+    postings = {}
+    targets = []
+    target_index = {}
+    compact = []
+    ranks = []
+    for record in records:
+        rid = record["id"]
+        target = record["target"]
+        slot = target_index.get(target)
+        if slot is None:
+            slot = len(targets)
+            target_index[target] = slot
+            targets.append(target)
+        rank = tier_rank(record["tier"])
+        compact.append((rid, record["ts"], rank, slot, record["message"]))
+        ranks.append(rank)
+        seen = set()
+        for token in tokenize(record["message"]):
+            if token in seen:
+                continue
+            seen.add(token)
+            postings.setdefault(token, []).append(rid)
+    for ids in postings.values():
+        ids.sort()
     return {
-        "records": list(records),
-        "tokens": tokens,
+        "records": compact,
+        "targets": targets,
         "ranks": ranks,
-        "by_tier": by_tier,
         "postings": postings,
-        "vocab": sorted(postings),
     }
 
 
 def build(records, meter=None):
     """Build the index; one unit is charged per record filed."""
     meter = meter if meter is not None else Meter()
-    postings = {}
     for record in records:
         meter.charge(1)
-        for token in _tokens(record["message"]):
-            postings.setdefault(token, []).append(record["id"])
-    return _structure(records, postings)
+    return _structure(records)
 
 
 def serialize(index):
-    """Write the index out as bytes."""
+    """Write the index out as canonical JSON bytes."""
     payload = {
         "magic": _MAGIC,
-        "built_at": round(time.time(), 6),
         "records": index["records"],
-        "postings": {token: sorted(ids) for token, ids in index["postings"].items()},
+        "targets": index["targets"],
+        "postings": index["postings"],
     }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def deserialize(data):
@@ -75,6 +88,12 @@ def deserialize(data):
     payload = json.loads(data.decode("utf-8"))
     if payload.get("magic") != _MAGIC:
         raise ValueError("unknown index payload")
-    records = payload["records"]
+    records = [tuple(record) for record in payload["records"]]
+    targets = list(payload["targets"])
     postings = {token: list(ids) for token, ids in payload["postings"].items()}
-    return _structure(records, postings)
+    return {
+        "records": records,
+        "targets": targets,
+        "ranks": [record[2] for record in records],
+        "postings": postings,
+    }

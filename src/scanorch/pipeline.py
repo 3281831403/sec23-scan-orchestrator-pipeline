@@ -4,9 +4,10 @@
 against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
 run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The whole batch is handed to intake in one pass so a very large batch is never
+materialised twice.  A condition that fails validation is reported as
+``{"ok": False}`` and touches nothing: counters, cache, meter and the index
+stay exactly as they were.
 """
 
 from __future__ import annotations
@@ -24,37 +25,38 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
     meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     index_obj = index_mod.build(records, meter=meter)
     return {
         "capacity": capacity,
-        "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
         },
     }
 
 
 def search(state, spec):
     """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
+    hits = query_mod.run(
+        state["index"], state["cache"], spec, meter=state["meter"]
+    )
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
+    cache_stats = state["cache"].stats()
+    state["stats"]["cache_hits"] = cache_stats["hits"]
+    state["stats"]["cache_misses"] = cache_stats["misses"]
     return {"ok": True, "hits": hits}
 
 
