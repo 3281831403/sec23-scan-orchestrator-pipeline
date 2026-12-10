@@ -1,36 +1,48 @@
 """Condition validation and hit assembly.
 
-A condition carries a term, a level name and a limit.  Validation is kept
-shallow on purpose: the caller is the search entry point, the segments are
-already typed there, and a deep check would duplicate the work.  What validation
-does guarantee is that a condition reaching :func:`run` carries a term, a level
-name and an integer limit.
+A condition carries exactly three keys: a term, a level name and a limit.
+Validation is strict because anything malformed must be turned away before it
+can touch the run counters: the term must be a single lowercase alphanumeric
+word (the shape tokens are stored in), the level must be one of p5..p1, and
+the limit must be an integer between 1 and LIMIT_MAX.
 
-Assembly walks the payload list, keeps the records whose message holds the term,
-orders the result newest first and trims to the limit before the level floor is
-applied, so a floor never has to look at more entries than the caller asked for.
+Assembly answers from the inverted index: only the records on the term's
+posting list are touched, one unit charged per candidate.  The result is
+filtered by the level floor, ordered newest first, trimmed to the limit, and
+then cached under the full (term, level, limit) key.  Callers always receive
+fresh copies, so mutating a returned list never poisons later answers.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
+from .index import tier_rank
 
 TIERS = ('p5', 'p4', 'p3', 'p2', 'p1')
 LIMIT_MAX = 50
+
+_SPEC_KEYS = frozenset({"term", "min_priority", "limit"})
+_TERM = re.compile(r"[a-z0-9]+\Z")
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a condition."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    term = spec.get("term")
-    if not isinstance(term, str) or not term:
+    if frozenset(spec) != _SPEC_KEYS:
+        return False, "bad_spec"
+    term = spec["term"]
+    if not isinstance(term, str) or not _TERM.match(term):
         return False, "bad_term"
-    level = spec.get("min_priority")
-    if not isinstance(level, str):
+    level = spec["min_priority"]
+    if not isinstance(level, str) or level not in TIERS:
         return False, "bad_level"
-    limit = spec.get("limit")
+    limit = spec["limit"]
     if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not 1 <= limit <= LIMIT_MAX:
         return False, "bad_limit"
     return True, ""
 
@@ -47,19 +59,18 @@ def _hit(record):
 def run(index, cache, spec, meter=None):
     """Assemble the hits for an already validated condition."""
     meter = meter if meter is not None else Meter()
-    term = spec["term"]
-    limit = spec["limit"]
-    floor = spec["min_priority"]
-    key = "%s|%d" % (term, limit)
+    key = (spec["term"], spec["min_priority"], spec["limit"])
     hits = cache.get(key)
     if hits is None:
+        floor = tier_rank(spec["min_priority"])
+        records = index["records"]
         hits = []
-        tokens = index["tokens"]
-        for record in index["records"]:
+        for position in index["postings"].get(spec["term"], ()):
             meter.charge(1)
-            if term in tokens[record["id"]]:
+            record = records[position]
+            if tier_rank(record["tier"]) >= floor:
                 hits.append(_hit(record))
+        hits.sort(key=lambda item: (-item["ts"], item["id"]))
+        del hits[spec["limit"]:]
         cache.put(key, hits)
-    hits.sort(key=lambda item: (-item["ts"], item["id"]))
-    del hits[limit:]
-    return [item for item in hits if item["tier"] >= floor]
+    return [dict(item) for item in hits]
